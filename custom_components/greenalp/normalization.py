@@ -1,6 +1,7 @@
 """Daily GreenAlp CSV and cumulative Recorder values."""
 
 import csv
+import re
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -13,6 +14,7 @@ PARIS = ZoneInfo("Europe/Paris")
 DAY = timedelta(days=1)
 CONSUMPTION = " - Consommation (kWh)"
 INDEX = " - Index (kWh)"
+ELECTRIC_REFERENCE = re.compile(r"[0-9]{6}EC[0-9]", re.IGNORECASE)
 
 
 def parse_export(payload):
@@ -27,9 +29,16 @@ def parse_export(payload):
             if not name.endswith(CONSUMPTION):
                 continue
             meter = name.removesuffix(CONSUMPTION)
-            if meter + INDEX not in header or "elec" not in meter.casefold().split():
+            parts = meter.split()
+            if not parts or meter + INDEX not in header:
                 continue
-            key = sha256(meter.split()[0].encode()).hexdigest()[:24]
+            reference = parts[0]
+            meter_labels = {part.casefold() for part in parts[1:]}
+            if meter_labels & {"gaz", "gas"}:
+                continue
+            if "elec" not in meter_labels and not ELECTRIC_REFERENCE.fullmatch(reference):
+                continue
+            key = sha256(reference.encode()).hexdigest()[:24]
             if key in columns:
                 raise DataError("Ambiguous electricity meter")
             columns[key] = column

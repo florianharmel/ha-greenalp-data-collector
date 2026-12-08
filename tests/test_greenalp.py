@@ -44,6 +44,13 @@ class NormalizationTest(unittest.TestCase):
         with self.assertRaises(DataError):
             parse_export(CSV + row.replace(b"2.250", b"5") + b"\n")
 
+    def test_electric_reference_preserves_series_after_label_change(self):
+        legacy = CSV.replace(b"000000ZZZ0", b"000000EC0")
+        renamed = legacy.replace(b"elec Fictif", b"AUT Fictif")
+        self.assertEqual(parse_export(renamed), parse_export(legacy))
+        with self.assertRaises(DataError):
+            parse_export(legacy.replace(b"elec Fictif", b"gaz Fictif"))
+
     def test_clock_changes(self):
         for before, after, hours in [
             (date(2026, 3, 28), date(2026, 3, 29), 23),
