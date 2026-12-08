@@ -1,8 +1,9 @@
 """Schedule one GreenAlp synchronization at a time."""
 
-from asyncio import sleep
+from asyncio import sleep, timeout
 from datetime import datetime, timezone
 from decimal import Decimal
+import logging
 from time import monotonic
 
 from homeassistant.components.recorder import get_instance
@@ -21,6 +22,9 @@ from .const import CONF_INTERVAL, CONF_METERS, DEFAULT_INTERVAL, DOMAIN
 from .cost import CONF_TARIFFS, COST_PARTS, FixedTariff, cost_statistics, estimate_costs
 from .normalization import PARIS, parse_export, rebuild_statistics
 
+_LOGGER = logging.getLogger(__name__)
+RECORDER_TIMEOUT = 30
+
 
 class Coordinator:
     def __init__(self, hass, entry):
@@ -36,6 +40,7 @@ class Coordinator:
         self.last_sync = None
         self.status = "waiting"
         self.error = None
+        self.stage = "idle"
         self._cancel = None
         self._running = False
         self._closed = False
@@ -85,10 +90,11 @@ class Coordinator:
     async def _read_statistics(self, recorder, ids):
         if not ids:
             return {}
-        rows = await recorder.async_add_executor_job(
-            statistics_during_period, self.hass, datetime(1970, 1, 1, tzinfo=timezone.utc),
-            None, set(ids.values()), "hour", None, {"state", "sum"},
-        )
+        async with timeout(RECORDER_TIMEOUT):
+            rows = await recorder.async_add_executor_job(
+                statistics_during_period, self.hass, datetime(1970, 1, 1, tzinfo=timezone.utc),
+                None, set(ids.values()), "hour", None, {"state", "sum"},
+            )
         return {
             key: {
                 datetime.fromtimestamp(row["start"], PARIS).date(): (
@@ -100,6 +106,11 @@ class Coordinator:
             }
             for key, statistic_id in ids.items()
         }
+
+    def _set_stage(self, stage):
+        self.stage = stage
+        if not self._closed:
+            async_dispatcher_send(self.hass, self.signal)
 
     async def refresh(self, *, full=False):
         if self._closed:
@@ -116,16 +127,20 @@ class Coordinator:
 
         try:
             recorder = get_instance(self.hass)
-            await recorder.async_block_till_done()
             if not self.readings and self.meters:
+                self._set_stage("restore_history")
                 existing = await self._read_history(recorder, self.meters)
                 self.readings = {
                     meter: {day: state for day, (state, _) in rows.items() if state is not None}
                     for meter, rows in existing.items()
                 }
+            if self._closed:
+                return
+            self._set_stage("greenalp_export")
             incoming = await self.hass.async_add_executor_job(self._fetch)
             if self._closed:
                 return
+            self._set_stage("recorder_energy")
             history = await self._read_history(recorder, incoming)
             if self._closed:
                 return
@@ -148,7 +163,9 @@ class Coordinator:
                         "mean_type": StatisticMeanType.NONE,
                     }, [{key: value for key, value in point.items() if value is not None}
                         for point in points])
-            await recorder.async_block_till_done()
+            if submitted:
+                async with timeout(RECORDER_TIMEOUT):
+                    await recorder.async_block_till_done()
             if self._closed:
                 return
             stored = history | await self._confirm_import(recorder, submitted)
@@ -156,6 +173,8 @@ class Coordinator:
                 meter: {day: state for day, (state, _) in rows.items() if state is not None}
                 for meter, rows in stored.items()
             })
+            if self._tariff_options:
+                self._set_stage("recorder_costs")
             await self._sync_costs(recorder, today)
             if self._closed:
                 return
@@ -179,14 +198,22 @@ class Coordinator:
             delay = min(delay, 60 * 2 ** min(self._failures - 1, 6))
             self._retry_at = monotonic() + delay
             self._full_pending |= full
-        except DataError:
-            self.status, self.error = "data_error", "data"
+        except DataError as error:
+            self.status, self.error = "data_error", str(error)
+            _LOGGER.warning("Échec de l’export GreenAlp : %s", error)
             self._full_pending |= full
-        except Exception:
+        except TimeoutError:
+            self.status, self.error = "import_error", f"recorder_timeout:{self.stage}"
+            _LOGGER.warning("Délai Recorder dépassé pour GreenAlp (%s)", self.stage)
+            self._full_pending |= full
+        except Exception as error:
             self.status, self.error = "import_error", "recorder"
+            _LOGGER.warning("Échec de la synchronisation GreenAlp (%s, %s)", self.stage, type(error).__name__)
             self._full_pending |= full
         finally:
             self._running = False
+            if not self.error:
+                self.stage = "idle"
             if not self._closed:
                 async_dispatcher_send(self.hass, self.signal)
                 if self.status != "auth_error":
@@ -219,7 +246,8 @@ class Coordinator:
                     "has_sum": True, "mean_type": StatisticMeanType.NONE,
                 }, points)
         if submitted:
-            await recorder.async_block_till_done()
+            async with timeout(RECORDER_TIMEOUT):
+                await recorder.async_block_till_done()
             await self._confirm_import(recorder, submitted, ids)
         self.costs = estimates
 

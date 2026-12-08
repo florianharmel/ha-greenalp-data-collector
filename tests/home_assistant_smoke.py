@@ -124,6 +124,14 @@ async def main():
                 retroactive = (await coordinator._read_statistics(recorder, {"total": cost_id}))["total"]
                 assert retroactive[date(2026, 3, 28)] == (Decimal("2.75"), Decimal("2.75"))
 
+                # Reading an unchanged export must not wait on Recorder's write queue.
+                with (
+                    patch.object(Client, "export", return_value=corrected),
+                    patch.object(type(recorder), "async_block_till_done", side_effect=AssertionError),
+                ):
+                    await coordinator.refresh()
+                assert coordinator.status == "connected", coordinator.error
+
                 with patch.object(Client, "export", side_effect=NetworkError()) as failed:
                     await coordinator.refresh()
                     await coordinator.refresh()

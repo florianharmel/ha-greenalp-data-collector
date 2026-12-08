@@ -97,6 +97,8 @@ class GreenAlpSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self):
+        if self.key == "connection":
+            return {"stage": self.coordinator.stage}
         if not self.meter:
             return None
         start, end = self._bounds()
